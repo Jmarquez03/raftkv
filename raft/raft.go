@@ -1,9 +1,12 @@
 package raft
 
 import (
-	"errors"
+	"bytes"
+	"encoding/json"
+	"fmt"
 	"log"
 	"math/rand/v2"
+	"net/http"
 	"sync"
 	"time"
 )
@@ -112,16 +115,21 @@ func NewNode(nodeID string, peers map[string]string) *Node {
 func (n *Node) Run() {
 	for range time.Tick(10 * time.Millisecond) {
 		var voteArgs *RequestVoteArgs
+		var appendArgs map[string]AppendEntriesArgs
 		n.mu.Lock()
+
 		switch {
 		case n.role == Leader && time.Since(n.lastHeartbeat) >= 500*time.Millisecond:
 			n.lastHeartbeat = time.Now()
-			// build AppendEntriesArgs here
+			appendArgs = n.heartbeatArgs()
 		case n.role != Leader && time.Since(n.lastHeard) >= n.electionTimeout:
 			args := n.startElection()
 			voteArgs = &args
 		}
 		n.mu.Unlock()
+		if appendArgs != nil {
+			n.sendHeartbeats(appendArgs)
+		}
 		if voteArgs != nil {
 			n.requestVotes(*voteArgs)
 		}
@@ -148,10 +156,24 @@ func (n *Node) RequestVote(args RequestVoteArgs) RequestVoteReply {
 	}
 	return RequestVoteReply{Term: n.currentTerm, VoteGranted: false}
 }
-func (n *Node) call(addr string, path string, args any, reply any) error {
-	// send args to addr/path, decode reply into reply
-	// return error if send fails or reply is invalid
-	return errors.New("not implemented")
+
+var httpClient = &http.Client{Timeout: 400 * time.Millisecond}
+
+// call POSTs args as JSON to http://addr+path and decodes the JSON response into reply.
+func (n *Node) call(addr, path string, args, reply any) error {
+	data, err := json.Marshal(args)
+	if err != nil {
+		return err
+	}
+	resp, err := httpClient.Post("http://"+addr+path, "application/json", bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("%s%s: %s", addr, path, resp.Status)
+	}
+	return json.NewDecoder(resp.Body).Decode(reply)
 }
 
 func (n *Node) requestVotes(args RequestVoteArgs) {
@@ -246,4 +268,49 @@ func (n *Node) becomeLeader() {
 	log.Printf("term %d: became leader", n.currentTerm)
 	// zero time: the next tick sends heartbeats immediately
 	n.lastHeartbeat = time.Time{}
+}
+
+// must be called with n.mu locked
+func (n *Node) heartbeatArgs() map[string]AppendEntriesArgs {
+	args := make(map[string]AppendEntriesArgs)
+	for peerID := range n.peers {
+		args[peerID] = AppendEntriesArgs{
+			Term:         n.currentTerm,
+			LeaderID:     n.nodeID,
+			PrevLogIndex: n.nextIndex[peerID] - 1,
+			PrevLogTerm:  n.log[n.nextIndex[peerID]-1].Term,
+			Entries:      nil,
+			LeaderCommit: n.commitIndex,
+		}
+	}
+	return args
+}
+
+func (n *Node) sendHeartbeats(appendArgs map[string]AppendEntriesArgs) {
+	for peerID, args := range appendArgs {
+		go func() {
+			var reply AppendEntriesReply
+			if err := n.call(n.peers[peerID], "/raft/append", args, &reply); err != nil {
+				return
+			}
+			n.mu.Lock()
+			defer n.mu.Unlock()
+			// 1. higher term → stepDown, return
+			if reply.Term > n.currentTerm {
+				n.stepDown(reply.Term)
+				return
+			}
+			// 2. stale: not Leader, or currentTerm != args.Term → return
+			if n.role != Leader || n.currentTerm != args.Term {
+				return
+			}
+			// 3. Stage 2: handle reply.Success here
+			if reply.Success {
+				// Update nextIndex and matchIndex for the peer
+				n.nextIndex[peerID] = args.PrevLogIndex + len(args.Entries) + 1
+				n.matchIndex[peerID] = n.nextIndex[peerID] - 1
+			}
+
+		}()
+	}
 }

@@ -1,32 +1,44 @@
 package main
 
 import (
-	"fmt"
+	"encoding/json"
 	"log"
 	"net/http"
 	"os"
 	"strings"
-	"time"
+
+	"github.com/Jmarquez03/raftkv/raft"
 )
 
 func main() {
-	// The ID of the node we are initializing
 	id := os.Getenv("NODELAB_NODE_ID")
-	// The port we are initializing
 	listen := os.Getenv("NODELAB_LISTEN")
-	// Check if port and ID have been initialized
 	if id == "" || listen == "" {
 		log.Fatal("NODELAB_NODE_ID and NODELAB_LISTEN must be set (nodelab sets them for you)")
 	}
 	log.SetPrefix("[" + id + "] ")
 	peers := parsePeers(os.Getenv("NODELAB_PEERS"))
 	log.Printf("listening on %s, peers: %v", listen, peers)
+
+	node := raft.NewNode(id, peers)
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /ping", func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprintf(w, "pong from %s\n", id)
-	})
-	go pingPeers(peers)
+	mux.HandleFunc("POST /raft/vote", handle(node.RequestVote))
+	mux.HandleFunc("POST /raft/append", handle(node.AppendEntries))
+	go node.Run()
 	log.Fatal(http.ListenAndServe(listen, mux))
+}
+
+// handle turns a Raft RPC method into an HTTP handler: JSON args in, JSON reply out.
+func handle[A, R any](rpc func(A) R) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var args A
+		if err := json.NewDecoder(r.Body).Decode(&args); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(rpc(args))
+	}
 }
 
 func parsePeers(s string) map[string]string {
@@ -37,17 +49,4 @@ func parsePeers(s string) map[string]string {
 		}
 	}
 	return peers
-}
-func pingPeers(peers map[string]string) {
-	client := &http.Client{Timeout: time.Second}
-	for range time.Tick(time.Second * 2) {
-		for id, addr := range peers {
-			resp, err := client.Get("http://" + addr + "/ping")
-			if err != nil {
-				log.Printf("ping %s failed: %v", id, err)
-				continue
-			}
-			resp.Body.Close()
-		}
-	}
 }
