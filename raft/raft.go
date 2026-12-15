@@ -7,6 +7,7 @@ import (
 	"log"
 	"math/rand/v2"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 )
@@ -74,6 +75,16 @@ type AppendEntriesReply struct {
 	Success bool `json:"success"`
 }
 
+// NodeState is a snapshot for debugging and tests.
+type NodeState struct {
+	ID          string     `json:"id"`
+	Term        int        `json:"term"`
+	Role        Role       `json:"role"`
+	CommitIndex int        `json:"commitIndex"`
+	LastApplied int        `json:"lastApplied"`
+	Log         []LogEntry `json:"log"`
+}
+
 // Node represents a node in the Raft consensus algorithm.
 type Node struct {
 	mu sync.Mutex
@@ -116,6 +127,8 @@ func (n *Node) Run() {
 	for range time.Tick(10 * time.Millisecond) {
 		var voteArgs *RequestVoteArgs
 		var appendArgs map[string]AppendEntriesArgs
+		var toApply []LogEntry
+		var firstIndex int
 		n.mu.Lock()
 
 		switch {
@@ -126,7 +139,16 @@ func (n *Node) Run() {
 			args := n.startElection()
 			voteArgs = &args
 		}
+		if n.lastApplied < n.commitIndex {
+			firstIndex = n.lastApplied + 1
+			toApply = slices.Clone(n.log[firstIndex : n.commitIndex+1])
+			n.lastApplied = n.commitIndex
+		}
 		n.mu.Unlock()
+		for i, e := range toApply {
+			// Stage 4 replaces this line with " "
+			log.Printf("applied index %d: %+v", firstIndex+i, e.Command)
+		}
 		if appendArgs != nil {
 			n.sendHeartbeats(appendArgs)
 		}
@@ -134,6 +156,12 @@ func (n *Node) Run() {
 			n.requestVotes(*voteArgs)
 		}
 	}
+}
+
+func (n *Node) State() NodeState {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return NodeState{n.nodeID, n.currentTerm, n.role, n.commitIndex, n.lastApplied, slices.Clone(n.log)}
 }
 func (n *Node) RequestVote(args RequestVoteArgs) RequestVoteReply {
 	n.mu.Lock()
@@ -222,6 +250,29 @@ func (n *Node) AppendEntries(args AppendEntriesArgs) AppendEntriesReply {
 	if args.PrevLogIndex < 0 || args.PrevLogIndex >= len(n.log) || n.log[args.PrevLogIndex].Term != args.PrevLogTerm {
 		return AppendEntriesReply{Term: n.currentTerm, Success: false}
 	}
+	// Entry i belongs at index PrevLogIndex+1+i
+	for i := range args.Entries {
+		index := args.PrevLogIndex + 1 + i
+		if index >= len(n.log) {
+			//Past the end: append this entry and everything after it
+			n.log = append(n.log, args.Entries[i:]...)
+			log.Printf("term %d: appended %d entries from %s, last index %d", n.currentTerm, len(args.Entries)-i, args.LeaderID, len(n.log)-1)
+			break
+		}
+		if n.log[index].Term != args.Entries[i].Term {
+			// This is a conflict: our entry here came from a different leader. Drop it and evrything after, take the leader's
+			if index <= n.commitIndex {
+				log.Fatalf("bug: truncating committed entry %d (commitIndex %d)", index, n.commitIndex)
+			}
+			n.log = append(n.log[:index], args.Entries[i:]...)
+			log.Printf("term %d: conflict at index %d, replaced with %d entries from %s", n.currentTerm, index, len(args.Entries)-i, args.LeaderID)
+			break
+		}
+	}
+	// Rule 5: commit up to what the leader committed, but only as far as this request proved our log matches
+	if c := min(args.LeaderCommit, args.PrevLogIndex+len(args.Entries)); c > n.commitIndex {
+		n.commitIndex = c
+	}
 	return AppendEntriesReply{Term: n.currentTerm, Success: true}
 }
 
@@ -274,12 +325,13 @@ func (n *Node) becomeLeader() {
 func (n *Node) heartbeatArgs() map[string]AppendEntriesArgs {
 	args := make(map[string]AppendEntriesArgs)
 	for peerID := range n.peers {
+		next := n.nextIndex[peerID]
 		args[peerID] = AppendEntriesArgs{
 			Term:         n.currentTerm,
 			LeaderID:     n.nodeID,
 			PrevLogIndex: n.nextIndex[peerID] - 1,
 			PrevLogTerm:  n.log[n.nextIndex[peerID]-1].Term,
-			Entries:      nil,
+			Entries:      slices.Clone(n.log[next:]),
 			LeaderCommit: n.commitIndex,
 		}
 	}
@@ -306,11 +358,53 @@ func (n *Node) sendHeartbeats(appendArgs map[string]AppendEntriesArgs) {
 			}
 			// 3. Stage 2: handle reply.Success here
 			if reply.Success {
-				// Update nextIndex and matchIndex for the peer
-				n.nextIndex[peerID] = args.PrevLogIndex + len(args.Entries) + 1
-				n.matchIndex[peerID] = n.nextIndex[peerID] - 1
+				match := args.PrevLogIndex + len(args.Entries)
+				if match > n.matchIndex[peerID] {
+					n.matchIndex[peerID] = match
+					n.nextIndex[peerID] = match + 1
+					n.advanceCommit()
+				}
+			} else {
+				// Follower's log doesn't match at PrevLogIndex: retry one entry earlier, never below 1
+				n.nextIndex[peerID] = max(1, min(n.nextIndex[peerID], args.PrevLogIndex))
+				n.lastHeartbeat = time.Time{} // retry on the next tick instead of waiting 500 ms
 			}
-
 		}()
 	}
+}
+
+// Must be called with n.mu locked
+// advanceCommit sets commitIndex to the highest N that a majority has and that is from the current term.
+func (n *Node) advanceCommit() {
+	majority := (len(n.peers)+1)/2 + 1
+	for N := len(n.log) - 1; N > n.commitIndex; N-- {
+		if n.log[N].Term != n.currentTerm {
+			//Figure 8: never commit an older term entry by counting replicas
+			//Terms only grow along the log, so everything below N is older too. Stop here
+			break
+		}
+		count := 1 //The leader has every entry in its own log
+		for _, m := range n.matchIndex {
+			if m >= N {
+				count++
+			}
+		}
+		if count >= majority {
+			n.commitIndex = N
+			log.Printf("term %d: committed through index %d", n.currentTerm, N)
+			return
+		}
+	}
+}
+
+// Submit appends cmd to the leader's log; it does not wait for commit.
+func (n *Node) Submit(cmd Command) (index, term int, isLeader bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.role != Leader {
+		return 0, n.currentTerm, false
+	}
+	n.log = append(n.log, LogEntry{Term: n.currentTerm, Command: cmd})
+	n.lastHeartbeat = time.Time{}
+	return len(n.log) - 1, n.currentTerm, true
 }

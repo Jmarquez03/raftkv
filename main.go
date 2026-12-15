@@ -24,6 +24,14 @@ func main() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /raft/vote", handle(node.RequestVote))
 	mux.HandleFunc("POST /raft/append", handle(node.AppendEntries))
+	mux.HandleFunc("POST /raft/submit", handle(func(cmd raft.Command) submitReply {
+		index, term, isLeader := node.Submit(cmd)
+		return submitReply{index, term, isLeader}
+	}))
+	mux.HandleFunc("GET /raft/state", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(node.State())
+	})
 	go node.Run()
 	log.Fatal(http.ListenAndServe(listen, mux))
 }
@@ -49,4 +57,10 @@ func parsePeers(s string) map[string]string {
 		}
 	}
 	return peers
+}
+
+type submitReply struct {
+	Index    int  `json:"index"`
+	Term     int  `json:"term"`
+	IsLeader bool `json:"isLeader"`
 }
