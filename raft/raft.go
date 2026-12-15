@@ -3,10 +3,13 @@ package raft
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"math/rand/v2"
 	"net/http"
+	"os"
 	"slices"
 	"sync"
 	"time"
@@ -88,8 +91,7 @@ type NodeState struct {
 // Node represents a node in the Raft consensus algorithm.
 type Node struct {
 	mu sync.Mutex
-	// Persistent State
-	// shortcut: in memory only; save these three fields to disk before replying to RPCs once crash recovery matters (Stage 3)
+	// Persistent State: saved to statePath on every change, before replying to or sending any RPC
 	currentTerm int
 	// "" means "nobody yet"
 	votedFor string
@@ -108,19 +110,63 @@ type Node struct {
 	lastHeard       time.Time
 	electionTimeout time.Duration
 	lastHeartbeat   time.Time
+	statePath       string // file holding currentTerm, votedFor and log
 }
 
-func NewNode(nodeID string, peers map[string]string) *Node {
+// persistentState is what goes to disk. Node's fields are lowercase, so JSON can't see them directly.
+type persistentState struct {
+	CurrentTerm int        `json:"currentTerm"`
+	VotedFor    string     `json:"votedFor"`
+	Log         []LogEntry `json:"log"`
+}
+
+func NewNode(nodeID string, peers map[string]string, statePath string) *Node {
 	n := &Node{
-		log:        []LogEntry{{Term: 0}}, // dummy entry
+		log:        []LogEntry{{Term: 0}}, // dummy entry; replaced by load() if a state file exists
 		nextIndex:  make(map[string]int),
 		matchIndex: make(map[string]int),
 		role:       Follower,
 		nodeID:     nodeID,
 		peers:      peers,
+		statePath:  statePath,
 	}
+	n.load()
 	n.resetElectionTimer()
 	return n
+}
+
+// must be called with n.mu locked, after changing currentTerm, votedFor or log
+func (n *Node) persist() {
+	data, err := json.Marshal(persistentState{n.currentTerm, n.votedFor, n.log})
+	if err != nil {
+		log.Fatalf("persist: %v", err)
+	}
+	// write a temp file, then rename: a kill mid-write can't leave a half-written state file
+	// shortcut: no fsync, so this survives a process kill but not a power cut; add f.Sync() if that matters
+	tmp := n.statePath + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		log.Fatalf("persist: %v", err)
+	}
+	if err := os.Rename(tmp, n.statePath); err != nil {
+		log.Fatalf("persist: %v", err)
+	}
+}
+
+// load restores saved state; a missing file just means this is the node's first start
+func (n *Node) load() {
+	data, err := os.ReadFile(n.statePath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return
+	}
+	if err != nil {
+		log.Fatalf("load: %v", err)
+	}
+	var s persistentState
+	if err := json.Unmarshal(data, &s); err != nil {
+		log.Fatalf("load: %v", err)
+	}
+	n.currentTerm, n.votedFor, n.log = s.CurrentTerm, s.VotedFor, s.Log
+	log.Printf("restored term %d, voted for %q, %d entries", n.currentTerm, n.votedFor, len(n.log)-1)
 }
 
 func (n *Node) Run() {
@@ -178,6 +224,7 @@ func (n *Node) RequestVote(args RequestVoteArgs) RequestVoteReply {
 		(args.LastLogTerm == lastTerm && args.LastLogIndex >= len(n.log)-1)
 	if canVote && upToDate {
 		n.votedFor = args.CandidateID
+		n.persist()
 		log.Printf("term %d: voted for %s", n.currentTerm, args.CandidateID)
 		n.resetElectionTimer()
 		return RequestVoteReply{Term: n.currentTerm, VoteGranted: true}
@@ -256,6 +303,7 @@ func (n *Node) AppendEntries(args AppendEntriesArgs) AppendEntriesReply {
 		if index >= len(n.log) {
 			//Past the end: append this entry and everything after it
 			n.log = append(n.log, args.Entries[i:]...)
+			n.persist()
 			log.Printf("term %d: appended %d entries from %s, last index %d", n.currentTerm, len(args.Entries)-i, args.LeaderID, len(n.log)-1)
 			break
 		}
@@ -265,6 +313,7 @@ func (n *Node) AppendEntries(args AppendEntriesArgs) AppendEntriesReply {
 				log.Fatalf("bug: truncating committed entry %d (commitIndex %d)", index, n.commitIndex)
 			}
 			n.log = append(n.log[:index], args.Entries[i:]...)
+			n.persist()
 			log.Printf("term %d: conflict at index %d, replaced with %d entries from %s", n.currentTerm, index, len(args.Entries)-i, args.LeaderID)
 			break
 		}
@@ -283,6 +332,7 @@ func (n *Node) stepDown(term int) {
 		n.currentTerm = term
 		n.role = Follower
 		n.votedFor = ""
+		n.persist()
 	}
 }
 
@@ -293,6 +343,7 @@ func (n *Node) startElection() RequestVoteArgs {
 	log.Printf("term %d: starting election", n.currentTerm)
 	n.votedFor = n.nodeID
 	n.role = Candidate
+	n.persist() // before the vote requests go out
 	n.resetElectionTimer()
 	requestVote := RequestVoteArgs{
 		Term:         n.currentTerm,
@@ -405,6 +456,7 @@ func (n *Node) Submit(cmd Command) (index, term int, isLeader bool) {
 		return 0, n.currentTerm, false
 	}
 	n.log = append(n.log, LogEntry{Term: n.currentTerm, Command: cmd})
+	n.persist() // the leader counts itself toward the commit majority, so its copy must survive a crash
 	n.lastHeartbeat = time.Time{}
 	return len(n.log) - 1, n.currentTerm, true
 }

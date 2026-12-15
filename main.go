@@ -5,6 +5,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/Jmarquez03/raftkv/raft"
@@ -19,8 +20,15 @@ func main() {
 	log.SetPrefix("[" + id + "] ")
 	peers := parsePeers(os.Getenv("NODELAB_PEERS"))
 	log.Printf("listening on %s, peers: %v", listen, peers)
-
-	node := raft.NewNode(id, peers)
+	exe, err := os.Executable()
+	if err != nil {
+		log.Fatal(err)
+	}
+	dataDir := filepath.Join(filepath.Dir(exe), "data")
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		log.Fatal(err)
+	}
+	node := raft.NewNode(id, peers, filepath.Join(dataDir, id+".json"))
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /raft/vote", handle(node.RequestVote))
 	mux.HandleFunc("POST /raft/append", handle(node.AppendEntries))
