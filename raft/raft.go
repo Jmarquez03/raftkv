@@ -89,7 +89,7 @@ type NodeState struct {
 type Node struct {
 	mu sync.Mutex
 	// Persistent State
-	// shortcut: in memory only; save these three fields to disk before replying to RPCs once crash recovery matters (Stage 5)
+	// shortcut: in memory only; save these three fields to disk before replying to RPCs once crash recovery matters (Stage 3)
 	currentTerm int
 	// "" means "nobody yet"
 	votedFor string
@@ -146,7 +146,7 @@ func (n *Node) Run() {
 		}
 		n.mu.Unlock()
 		for i, e := range toApply {
-			// Stage 4 replaces this line with " "
+			// Stage 4 replaces this line with "apply to KV store"
 			log.Printf("applied index %d: %+v", firstIndex+i, e.Command)
 		}
 		if appendArgs != nil {
