@@ -4,7 +4,9 @@ A replicated key-value store in Go, built from scratch on the [Raft consensus al
 
 No Raft libraries: elections, log replication, commit rules and persistence are all in [`raft/raft.go`](raft/raft.go), about 500 lines.
 
-<!-- Demo: add a GIF or video of demo.ps1 running in nodelab while the leader is killed -->
+![Three raftkv nodes in nodelab. The leader, n2, is killed: its ring turns red and dashed, calls to it fail, and n1 takes over as leader in term 2.](docs/leader-kill.gif)
+
+Three raftkv processes running in [nodelab](https://github.com/Jmarquez03/nodelab), with a script writing a key every 100 ms. Four seconds in, I kill the leader, n2. In this run, n1 won the election for term 2 1.85 s later. The first write after the kill was acknowledged 1.98 s after it. The script got 94 acknowledgements and read all 94 keys back from the new leader.
 
 ## What it does
 
