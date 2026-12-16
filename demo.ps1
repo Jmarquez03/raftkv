@@ -1,11 +1,11 @@
 # demo.ps1: write k1..k200, kill the leader while it runs, then verify no acknowledged write was lost
+# Asks nodelab where each running node listens, so this works for processes and containers alike.
 function Find-Leader {
-    $ids = (Get-Process raftkv -ErrorAction SilentlyContinue).Id
-    if (-not $ids) { return $null }
-    foreach ($c in Get-NetTCPConnection -State Listen -OwningProcess $ids -ErrorAction SilentlyContinue) {
+    try { $nodes = (Invoke-RestMethod http://127.0.0.1:7070/api/state -TimeoutSec 2).nodes } catch { return $null }
+    foreach ($n in $nodes | Where-Object { $_.port }) {
         try {
-            $s = Invoke-RestMethod "http://127.0.0.1:$($c.LocalPort)/raft/state" -TimeoutSec 1
-            if ($s.role -eq "leader") { return $c.LocalPort }
+            $s = Invoke-RestMethod "http://127.0.0.1:$($n.port)/raft/state" -TimeoutSec 1
+            if ($s.role -eq "leader") { return $n.port }
         } catch {}
     }
 }

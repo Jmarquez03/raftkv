@@ -1,19 +1,34 @@
-$api = "http://127.0.0.1:7070/api"
-$exe = "C:\SoloProjects\raftkv\raftkv.exe"
-$ids = "n1", "n2", "n3"
+# Adds a raftkv cluster to nodelab: N nodes and every directed edge between them.
+# Run it while the lab is stopped.
+#   .\cluster.ps1                      3 nodes as local processes (needs raftkv.exe)
+#   .\cluster.ps1 -Docker -Count 5     5 nodes as containers (needs: docker build -t raftkv:latest .)
+param(
+    [int]$Count = 3,
+    [switch]$Docker
+)
 
-$x = 150
+$api = "http://127.0.0.1:7070/api"
+$ids = 1..$Count | ForEach-Object { "n$_" }
+
+$i = 0
 foreach ($id in $ids) {
-    $node = @{ id = $id; runtime = "process"; command = @($exe); x = $x; y = 450 } | ConvertTo-Json
-    Invoke-RestMethod -Method Post -Uri "$api/nodes" -ContentType "application/json" -Body $node
-    $x += 200
+    # nodes on a circle, so every edge stays visible
+    $angle = 2 * [Math]::PI * $i / $Count - [Math]::PI / 2
+    $node = @{ id = $id; x = [int](420 + 220 * [Math]::Cos($angle)); y = [int](300 + 220 * [Math]::Sin($angle)) }
+    if ($Docker) {
+        # the volume holds data/<id>.json, so the log survives kill and restart
+        $node += @{ runtime = "docker"; image = "raftkv:latest"; volume = "/app/data" }
+    } else {
+        $node += @{ runtime = "process"; command = @("$PSScriptRoot\raftkv.exe") }
+    }
+    Invoke-RestMethod -Method Post -Uri "$api/nodes" -ContentType "application/json" -Body ($node | ConvertTo-Json)
+    $i++
 }
 
 foreach ($from in $ids) {
     foreach ($to in $ids) {
         if ($from -ne $to) {
-            $edge = @{ from = $from; to = $to } | ConvertTo-Json
-            Invoke-RestMethod -Method Post -Uri "$api/edges" -ContentType "application/json" -Body $edge
+            Invoke-RestMethod -Method Post -Uri "$api/edges" -ContentType "application/json" -Body (@{ from = $from; to = $to } | ConvertTo-Json)
         }
     }
 }
