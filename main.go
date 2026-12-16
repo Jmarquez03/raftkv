@@ -32,6 +32,12 @@ func main() {
 	applyCh := make(chan raft.ApplyMsg)
 	node := raft.NewNode(id, peers, filepath.Join(dataDir, id+".json"), applyCh)
 	store := kv.New(node, applyCh)
+	go node.Run()
+	log.Fatal(http.ListenAndServe(listen, newMux(node, store)))
+}
+
+// newMux registers the Raft RPC, debug and KV routes. The tests serve the same routes.
+func newMux(node *raft.Node, store *kv.Store) *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /raft/vote", handle(node.RequestVote))
 	mux.HandleFunc("POST /raft/append", handle(node.AppendEntries))
@@ -46,8 +52,7 @@ func main() {
 	mux.HandleFunc("PUT /kv/{key}", store.Handle(raft.OpPut))
 	mux.HandleFunc("GET /kv/{key}", store.Handle(raft.OpGet))
 	mux.HandleFunc("DELETE /kv/{key}", store.Handle(raft.OpDelete))
-	go node.Run()
-	log.Fatal(http.ListenAndServe(listen, mux))
+	return mux
 }
 
 // handle turns a Raft RPC method into an HTTP handler: JSON args in, JSON reply out.

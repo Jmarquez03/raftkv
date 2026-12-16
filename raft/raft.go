@@ -121,6 +121,8 @@ type Node struct {
 	statePath       string          // file holding currentTerm, votedFor and log
 	applyCh         chan<- ApplyMsg //committed entries go here, in order
 	leaderID        string          //who we think the leader is' "" if unknown
+	stop            chan struct{}   // closed by Stop to end Run
+	stopped         bool
 }
 
 // persistentState is what goes to disk. Node's fields are lowercase, so JSON can't see them directly.
@@ -140,6 +142,7 @@ func NewNode(nodeID string, peers map[string]string, statePath string, applyCh c
 		peers:      peers,
 		statePath:  statePath,
 		applyCh:    applyCh,
+		stop:       make(chan struct{}),
 	}
 	n.load()
 	n.resetElectionTimer()
@@ -148,6 +151,9 @@ func NewNode(nodeID string, peers map[string]string, statePath string, applyCh c
 
 // must be called with n.mu locked, after changing currentTerm, votedFor or log
 func (n *Node) persist() {
+	if n.stopped {
+		return // a stopped node serves no RPCs, and its state directory may already be gone
+	}
 	data, err := json.Marshal(persistentState{n.currentTerm, n.votedFor, n.log})
 	if err != nil {
 		log.Fatalf("persist: %v", err)
@@ -180,8 +186,25 @@ func (n *Node) load() {
 	log.Printf("restored term %d, voted for %q, %d entries", n.currentTerm, n.votedFor, len(n.log)-1)
 }
 
+// Stop ends Run and stops all further disk writes. Used to shut a node down cleanly in tests.
+func (n *Node) Stop() {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if !n.stopped {
+		n.stopped = true
+		close(n.stop)
+	}
+}
+
 func (n *Node) Run() {
-	for range time.Tick(10 * time.Millisecond) {
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-n.stop:
+			return
+		case <-ticker.C:
+		}
 		var voteArgs *RequestVoteArgs
 		var appendArgs map[string]AppendEntriesArgs
 		var toApply []LogEntry
