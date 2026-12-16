@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/Jmarquez03/raftkv/kv"
 	"github.com/Jmarquez03/raftkv/raft"
 )
 
@@ -28,7 +29,9 @@ func main() {
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
 		log.Fatal(err)
 	}
-	node := raft.NewNode(id, peers, filepath.Join(dataDir, id+".json"))
+	applyCh := make(chan raft.ApplyMsg)
+	node := raft.NewNode(id, peers, filepath.Join(dataDir, id+".json"), applyCh)
+	store := kv.New(node, applyCh)
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /raft/vote", handle(node.RequestVote))
 	mux.HandleFunc("POST /raft/append", handle(node.AppendEntries))
@@ -40,6 +43,9 @@ func main() {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(node.State())
 	})
+	mux.HandleFunc("PUT /kv/{key}", store.Handle(raft.OpPut))
+	mux.HandleFunc("GET /kv/{key}", store.Handle(raft.OpGet))
+	mux.HandleFunc("DELETE /kv/{key}", store.Handle(raft.OpDelete))
 	go node.Run()
 	log.Fatal(http.ListenAndServe(listen, mux))
 }

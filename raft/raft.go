@@ -48,6 +48,13 @@ type LogEntry struct {
 	Command Command `json:"command"`
 }
 
+// ApplyMsg is one committed entry, delivered in log order to whoever applies commands.
+type ApplyMsg struct {
+	Index   int
+	Term    int
+	Command Command
+}
+
 // RequestVoteArgs represents the arguments for a RequestVote RPC.
 type RequestVoteArgs struct {
 	Term         int    `json:"term"`
@@ -86,6 +93,7 @@ type NodeState struct {
 	CommitIndex int        `json:"commitIndex"`
 	LastApplied int        `json:"lastApplied"`
 	Log         []LogEntry `json:"log"`
+	LeaderID    string     `json:"leaderID"`
 }
 
 // Node represents a node in the Raft consensus algorithm.
@@ -110,7 +118,9 @@ type Node struct {
 	lastHeard       time.Time
 	electionTimeout time.Duration
 	lastHeartbeat   time.Time
-	statePath       string // file holding currentTerm, votedFor and log
+	statePath       string          // file holding currentTerm, votedFor and log
+	applyCh         chan<- ApplyMsg //committed entries go here, in order
+	leaderID        string          //who we think the leader is' "" if unknown
 }
 
 // persistentState is what goes to disk. Node's fields are lowercase, so JSON can't see them directly.
@@ -120,7 +130,7 @@ type persistentState struct {
 	Log         []LogEntry `json:"log"`
 }
 
-func NewNode(nodeID string, peers map[string]string, statePath string) *Node {
+func NewNode(nodeID string, peers map[string]string, statePath string, applyCh chan<- ApplyMsg) *Node {
 	n := &Node{
 		log:        []LogEntry{{Term: 0}}, // dummy entry; replaced by load() if a state file exists
 		nextIndex:  make(map[string]int),
@@ -129,6 +139,7 @@ func NewNode(nodeID string, peers map[string]string, statePath string) *Node {
 		nodeID:     nodeID,
 		peers:      peers,
 		statePath:  statePath,
+		applyCh:    applyCh,
 	}
 	n.load()
 	n.resetElectionTimer()
@@ -192,8 +203,7 @@ func (n *Node) Run() {
 		}
 		n.mu.Unlock()
 		for i, e := range toApply {
-			// Stage 4 replaces this line with "apply to KV store"
-			log.Printf("applied index %d: %+v", firstIndex+i, e.Command)
+			n.applyCh <- ApplyMsg{Index: firstIndex + i, Term: e.Term, Command: e.Command}
 		}
 		if appendArgs != nil {
 			n.sendHeartbeats(appendArgs)
@@ -207,7 +217,7 @@ func (n *Node) Run() {
 func (n *Node) State() NodeState {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	return NodeState{n.nodeID, n.currentTerm, n.role, n.commitIndex, n.lastApplied, slices.Clone(n.log)}
+	return NodeState{n.nodeID, n.currentTerm, n.role, n.commitIndex, n.lastApplied, slices.Clone(n.log), n.leaderID}
 }
 func (n *Node) RequestVote(args RequestVoteArgs) RequestVoteReply {
 	n.mu.Lock()
@@ -293,6 +303,7 @@ func (n *Node) AppendEntries(args AppendEntriesArgs) AppendEntriesReply {
 		return AppendEntriesReply{Term: n.currentTerm, Success: false}
 	}
 	n.role = Follower
+	n.leaderID = args.LeaderID
 	n.resetElectionTimer()
 	if args.PrevLogIndex < 0 || args.PrevLogIndex >= len(n.log) || n.log[args.PrevLogIndex].Term != args.PrevLogTerm {
 		return AppendEntriesReply{Term: n.currentTerm, Success: false}
@@ -332,6 +343,7 @@ func (n *Node) stepDown(term int) {
 		n.currentTerm = term
 		n.role = Follower
 		n.votedFor = ""
+		n.leaderID = ""
 		n.persist()
 	}
 }
@@ -343,6 +355,7 @@ func (n *Node) startElection() RequestVoteArgs {
 	log.Printf("term %d: starting election", n.currentTerm)
 	n.votedFor = n.nodeID
 	n.role = Candidate
+	n.leaderID = ""
 	n.persist() // before the vote requests go out
 	n.resetElectionTimer()
 	requestVote := RequestVoteArgs{
@@ -363,6 +376,7 @@ func (n *Node) resetElectionTimer() {
 // must be called with n.mu locked
 func (n *Node) becomeLeader() {
 	n.role = Leader
+	n.leaderID = n.nodeID
 	for peerID := range n.peers {
 		n.nextIndex[peerID] = len(n.log)
 		n.matchIndex[peerID] = 0
